@@ -37,3 +37,8 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
 }
+
+kotlinOptions {
+    jvmTarget = "17"
+    freeCompilerArgs += listOf("-opt-in=kotlinx.serialization.ExperimentalSerializationApi")
+}
