@@ -35,9 +35,9 @@ jobs:
           PYTHONPATH: .
         run: python3 -m unittest discover -s tests -v
 
-  # 2. ARM64 원격 프록시 서버 Docker 이미지 빌드 (및 main/태그 푸시 시 GHCR 배포)
-  server-docker-arm64:
-    name: Build ARM64 Server Image
+  # 2. Multi-Arch (AMD64/ARM64) 원격 프록시 서버 Docker 이미지 빌드 (및 main/태그 푸시 시 GHCR 배포)
+  server-docker:
+    name: Build Server Image (AMD64 & ARM64)
     needs: server-test
     runs-on: ubuntu-latest
     steps:
@@ -59,12 +59,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push linux/arm64 image
+      - name: Build and push linux/amd64,linux/arm64 image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: server/Dockerfile
-          platforms: linux/arm64
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/web-distill-proxy:latest
@@ -113,7 +113,7 @@ jobs:
   # 4. v* 태그 푸시 시 GitHub Release 자동 생성 및 APK 첨부
   release:
     name: Publish GitHub Release
-    needs: [ android-apk, server-docker-arm64 ]
+    needs: [ android-apk, server-docker ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

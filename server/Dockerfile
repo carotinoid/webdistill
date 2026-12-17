@@ -1,5 +1,5 @@
-# ARM64-compatible Single-Node Proxy Server
-FROM mcr.microsoft.com/playwright/python:v1.48.0-jammy
+# Multi-Arch (AMD64/ARM64) Single-Node Proxy Server
+FROM mcr.microsoft.com/playwright/python:v1.66.0-jammy
 
 WORKDIR /app
 COPY server/requirements.txt /app/requirements.txt
