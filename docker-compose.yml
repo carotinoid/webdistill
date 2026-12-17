@@ -1,0 +1,18 @@
+services:
+  web-distill-proxy:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: web-distill-proxy
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./vault_data:/app/vault_data
+      - ./certs:/app/certs
+      - ./shared/zstd_dict.bin:/app/shared/zstd_dict.bin:ro
+    shm_size: "2gb"
+    environment:
+      - WD_VAULT_DIR=/app/vault_data
+      - WD_DICT_PATH=/app/shared/zstd_dict.bin
+      - WD_VAULT_KEY=${WD_VAULT_KEY:-}
