@@ -36,11 +36,12 @@ class TunnelClient(
             var backoffMs = 1000L
             while (isActive) {
                 try {
-                    onStatusChange("Connecting...")
+                    val mode = if (useTls) "TLS 1.3" else "Plain"
+                    onStatusChange("Connecting to $host:$port ($mode)...")
                     val sock = connectSocket()
                     socket = sock
                     backoffMs = 1000L
-                    onStatusChange("Connected (TLS 1.3)")
+                    onStatusChange("Connected ($mode) · $host:$port")
 
                     // Auto-resume any interrupted downloads from exact byte offset
                     for ((jobId, buf) in partialBuffers) {
@@ -122,6 +123,10 @@ class TunnelClient(
 
     fun stop() {
         scope.cancel()
-        socket?.close()
+        val s = socket
+        socket = null
+        if (s != null) {
+            Thread { runCatching { s.close() } }.start()
+        }
     }
 }
