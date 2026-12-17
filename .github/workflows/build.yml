@@ -1,0 +1,159 @@
+name: Build APK & ARM64 Server
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  # 1. 서버 코어 단위 테스트
+  server-test:
+    name: Server Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r server/requirements.txt
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: .
+        run: python3 -m unittest discover -s tests -v
+
+  # 2. ARM64 원격 프록시 서버 Docker 이미지 빌드 (및 main/태그 푸시 시 GHCR 배포)
+  server-docker-arm64:
+    name: Build ARM64 Server Image
+    needs: server-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (ARM64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/web-distill-proxy:latest
+            ghcr.io/${{ github.repository_owner }}/web-distill-proxy:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # 3. Android APK 빌드 (Debug + 선택적 Release 서명)
+  android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle (Wrapper 없이도 동작)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Embed shared Zstd dictionary into app assets (if present)
+        run: |
+          mkdir -p android-client/app/src/main/assets
+          if [ -f shared/zstd_dict.bin ]; then
+            cp shared/zstd_dict.bin android-client/app/src/main/assets/zstd_dict.bin
+          fi
+
+      - name: Build Debug APK
+        working-directory: android-client
+        run: gradle assembleDebug --no-daemon
+
+      - name: Build Release APK (Unsigned or Signed)
+        working-directory: android-client
+        run: gradle assembleRelease --no-daemon
+
+      - name: Sign Release APK (when keystore secrets are configured)
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          UNSIGNED_APK="android-client/app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_APK="android-client/app/build/outputs/apk/release/web-distill-release-signed.apk"
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out "$SIGNED_APK" \
+            aligned.apk
+          rm -f release.keystore aligned.apk
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-distill-apks
+          path: |
+            android-client/app/build/outputs/apk/debug/*.apk
+            android-client/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+  # 4. v* 태그 푸시 시 GitHub Release 자동 생성 및 APK 첨부
+  release:
+    name: Publish GitHub Release
+    needs: [ android-apk, server-docker-arm64 ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APK Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: web-distill-apks
+          path: dist-apks
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-apks/**/*.apk
+          generate_release_notes: true
