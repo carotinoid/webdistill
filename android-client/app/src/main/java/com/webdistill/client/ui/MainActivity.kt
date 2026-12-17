@@ -4,7 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Bundle
 import android.text.InputType
+import android.util.Base64
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Button
@@ -17,12 +21,15 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.floatingactionbutton.FloatingActionButton
+import com.webdistill.client.codec.CborDecoder
+import com.webdistill.client.codec.DocumentIr
 import com.webdistill.client.codec.IrDecoder
 import com.webdistill.client.net.TunnelClient
 import com.webdistill.client.protocol.Frame
 import com.webdistill.client.protocol.FrameConstants
 import kotlinx.serialization.cbor.Cbor
 import kotlinx.serialization.encodeToByteArray
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -44,7 +51,9 @@ class MainActivity : AppCompatActivity() {
     private var tunnel: TunnelClient? = null
     private lateinit var decoder: IrDecoder
     private var currentPageId: Int = 0
+    private var currentDoc: DocumentIr? = null
     private var darkMode: Boolean = false
+    private val jobMeta = ConcurrentHashMap<Int, Map<String, Any?>>()
 
     private var serverHost: String = DEFAULT_HOST
     private var serverPort: Int = DEFAULT_PORT
@@ -73,15 +82,44 @@ class MainActivity : AppCompatActivity() {
 
         urlInput = EditText(this).apply {
             hint = "https://example.com"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, event ->
+                val isGoAction = actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_SEARCH ||
+                    actionId == EditorInfo.IME_ACTION_SEND
+                val isEnterKey = event != null &&
+                    event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                    event.action == KeyEvent.ACTION_DOWN
+                if (isGoAction || isEnterKey) {
+                    submitUrl()
+                    true
+                } else {
+                    false
+                }
+            }
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN) {
+                    submitUrl()
+                    true
+                } else {
+                    false
+                }
+            }
         }
         val goBtn = Button(this).apply {
             text = "이동"
-            setOnClickListener { navigateTo(urlInput.text.toString().trim()) }
+            setOnClickListener { submitUrl() }
         }
         val themeBtn = Button(this).apply {
             text = "테마"
-            setOnClickListener { darkMode = !darkMode }
+            setOnClickListener {
+                darkMode = !darkMode
+                currentDoc?.let { renderCurrentDoc(it) }
+            }
         }
         topBar.addView(urlInput)
         topBar.addView(goBtn)
@@ -125,6 +163,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun submitUrl() {
+        val raw = urlInput.text.toString().trim()
+        if (raw.isEmpty()) return
+        val normalized = if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            raw
+        } else {
+            "https://$raw"
+        }
+        urlInput.setText(normalized)
+        urlInput.setSelection(normalized.length)
+        hideKeyboard()
+        navigateTo(normalized)
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
+        urlInput.clearFocus()
+    }
 
     private fun loadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -225,36 +283,95 @@ class MainActivity : AppCompatActivity() {
 
     private fun reconnectTunnel() {
         tunnel?.stop()
+        jobMeta.clear()
         tunnel = TunnelClient(
             host = serverHost,
             port = serverPort,
             useTls = useTls,
-            onJobComplete = { jobId, _, flags, payload ->
+            onJobAck = { jobId, ackPayload ->
+                runCatching {
+                    val ack = CborDecoder.decodeMap(ackPayload)
+                    val merged = HashMap<String, Any?>()
+                    jobMeta[jobId]?.let { merged.putAll(it) }
+                    merged.putAll(ack)
+                    jobMeta[jobId] = merged
+                }
+            },
+            onJobComplete = { jobId, frameType, flags, payload ->
                 runOnUiThread {
-                    val raw = when {
-                        (flags.toInt() and FrameConstants.FLAG_STATELESS_DICT_ZSTD) != 0 ->
-                            decoder.decompressStateless(payload)
-                        (flags.toInt() and FrameConstants.FLAG_STATEFUL_STREAM_ZSTD) != 0 ->
-                            decoder.decompressStateful(payload)
-                        else -> payload
-                    }
-                    statusView.text = "Job #$jobId loaded (${payload.size}B compressed -> ${raw.size}B)"
-                    val html = LocalHtmlRenderer.wrapDocument(
-                        title = "Page #$jobId",
-                        bodyHtml = "<p>수신 완료: ${payload.size} bytes (복원 ${raw.size} bytes)</p>",
-                        darkMode = darkMode
-                    )
-                    webView.loadDataWithBaseURL("https://local.wd/", html, "text/html", "utf-8", null)
+                    handleJobComplete(jobId, frameType, flags, payload)
                 }
             },
             onStatusChange = { status ->
                 runOnUiThread { statusView.text = status }
+            },
+            onError = { jobId, errPayload ->
+                val msg = runCatching {
+                    val map = CborDecoder.decodeMap(errPayload)
+                    val code = map["code"]?.toString() ?: ""
+                    val text = map["message"]?.toString() ?: ""
+                    if (text.isNotEmpty()) "[$code] $text" else "Server error on job #$jobId"
+                }.getOrDefault("Server error on job #$jobId")
+                runOnUiThread { statusView.text = "오류: $msg" }
             }
         ).also { it.start() }
     }
 
+    private fun handleJobComplete(jobId: Int, frameType: Byte, flags: Byte, payload: ByteArray) {
+        val meta = jobMeta.remove(jobId) ?: emptyMap()
+        val contentType = meta["content_type"]?.toString().orEmpty()
+
+        try {
+            // 1. On-demand image payload (AVIF / WebP)
+            if (contentType.startsWith("image/")) {
+                val imgId = (meta["img_id"] as? Number)?.toInt()
+                if (imgId != null) {
+                    val b64 = Base64.encodeToString(payload, Base64.NO_WRAP)
+                    val dataUrl = "data:$contentType;base64,$b64"
+                    webView.evaluateJavascript("wdSetImg($imgId, '$dataUrl');", null)
+                    statusView.text = "이미지 #$imgId 로드 완료 (${payload.size}B)"
+                }
+                return
+            }
+
+            // 2. Decompress payload (Stateless Dict-Zstd or Stateful Stream-Zstd)
+            val raw = when {
+                (flags.toInt() and FrameConstants.FLAG_STATELESS_DICT_ZSTD) != 0 ->
+                    decoder.decompressStateless(payload)
+                (flags.toInt() and FrameConstants.FLAG_STATEFUL_STREAM_ZSTD) != 0 ->
+                    decoder.decompressStateful(payload)
+                else -> payload
+            }
+
+            // 3. Decode CBOR DocumentIR or DocumentDiff
+            val map = CborDecoder.decodeMap(raw)
+            val doc = if (frameType == FrameConstants.DIFF_DATA && currentDoc != null) {
+                DocumentIr.applyDiff(currentDoc!!, map)
+            } else {
+                DocumentIr.fromMap(map)
+            }
+
+            currentDoc = doc
+            currentPageId = doc.pageId
+            if (doc.baseUrl.isNotBlank()) {
+                urlInput.setText(doc.baseUrl)
+            }
+            renderCurrentDoc(doc)
+            statusView.text = "${doc.title.ifBlank { "Page #$jobId" }} (${payload.size}B → ${raw.size}B, ${doc.blocks.size}블록)"
+        } catch (e: Exception) {
+            statusView.text = "렌더링 오류: ${e.message}"
+        }
+    }
+
+    private fun renderCurrentDoc(doc: DocumentIr) {
+        val html = LocalHtmlRenderer.renderDocument(doc, darkMode = darkMode)
+        val baseUrl = doc.baseUrl.ifBlank { "https://local.wd/" }
+        webView.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", null)
+    }
+
     private fun navigateTo(url: String) {
         if (url.isEmpty()) return
+        statusView.text = "요청 중: $url"
         val cborPayload = Cbor.encodeToByteArray(mapOf("url" to url, "profile_id" to profileId))
         tunnel?.sendFrame(Frame(type = FrameConstants.REQ_URL, priority = 1, payload = cborPayload))
     }
@@ -268,6 +385,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onAction(actId: Int, value: String) {
+            runOnUiThread { statusView.text = "액션 전송 중 (#$actId)..." }
             val payload = Cbor.encodeToByteArray(
                 mapOf("page_id" to currentPageId.toString(), "act_id" to actId.toString(), "payload" to value)
             )

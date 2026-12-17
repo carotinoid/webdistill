@@ -24,7 +24,9 @@ class TunnelClient(
     private val port: Int,
     private val useTls: Boolean = true,
     private val onJobComplete: (jobId: Int, frameType: Byte, flags: Byte, payload: ByteArray) -> Unit,
-    private val onStatusChange: (String) -> Unit
+    private val onStatusChange: (String) -> Unit,
+    private val onJobAck: (jobId: Int, payload: ByteArray) -> Unit = { _, _ -> },
+    private val onError: (jobId: Int, payload: ByteArray) -> Unit = { _, _ -> }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val outbound = Channel<Frame>(capacity = Channel.UNLIMITED)
@@ -113,10 +115,11 @@ class TunnelClient(
                 }
             }
             FrameConstants.JOB_ACK -> {
+                onJobAck(frame.jobId, frame.payload)
                 onStatusChange("Receiving job #${frame.jobId}...")
             }
             FrameConstants.ERROR -> {
-                onStatusChange("Server error on job #${frame.jobId}")
+                onError(frame.jobId, frame.payload)
             }
         }
     }
