@@ -71,8 +71,8 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/web-distill-proxy:${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-  # 3. Android APK 빌드 (Debug + 선택적 Release 서명)
+  
+# 3. Android APK 빌드 (서명 설정 없이 바로 설치 가능한 Debug APK)
   android-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
@@ -85,8 +85,8 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK Licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: Setup Gradle (Wrapper 없이도 동작)
         uses: gradle/actions/setup-gradle@v4
@@ -104,41 +104,12 @@ jobs:
         working-directory: android-client
         run: gradle assembleDebug --no-daemon
 
-      - name: Build Release APK (Unsigned or Signed)
-        working-directory: android-client
-        run: gradle assembleRelease --no-daemon
-
-      - name: Sign Release APK (when keystore secrets are configured)
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
-          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
-          UNSIGNED_APK="android-client/app/build/outputs/apk/release/app-release-unsigned.apk"
-          SIGNED_APK="android-client/app/build/outputs/apk/release/web-distill-release-signed.apk"
-          "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" aligned.apk
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks release.keystore \
-            --ks-pass "pass:$KEYSTORE_PASSWORD" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --key-pass "pass:$KEY_PASSWORD" \
-            --out "$SIGNED_APK" \
-            aligned.apk
-          rm -f release.keystore aligned.apk
-
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: web-distill-apks
-          path: |
-            android-client/app/build/outputs/apk/debug/*.apk
-            android-client/app/build/outputs/apk/release/*.apk
+          path: android-client/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
   # 4. v* 태그 푸시 시 GitHub Release 자동 생성 및 APK 첨부
   release:
     name: Publish GitHub Release
